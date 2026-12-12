@@ -1,30 +1,12 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const { DATA_DIR, PROFILE_NAME_RE, profilePath, withLock, atomicWriteFileSync, saveProfileText, sha256 } = require('./storage');
+const agentKeys = require('./agent-keys');
+const agentApi = require('./agent-api');
 
 const PORT = process.env.PORT || 4545;
-const DATA_DIR = path.join(__dirname, 'data');
 const PUBLIC_DIR = path.join(__dirname, 'public');
-
-if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-
-const PROFILE_NAME_RE = /^[a-zA-Z0-9_-]{1,30}$/;
-function profilePath(name) { return path.join(DATA_DIR, name + '.json'); }
-
-const BACKUP_KEEP = 7;
-// Snapshot a profile once per day before its first overwrite, keep the last 7.
-function backupProfile(name) {
-  const file = profilePath(name);
-  if (!fs.existsSync(file)) return;
-  const dir = path.join(DATA_DIR, '_backups', name);
-  fs.mkdirSync(dir, { recursive: true });
-  const today = new Date().toISOString().slice(0, 10);
-  const dest = path.join(dir, today + '.json');
-  if (fs.existsSync(dest)) return;
-  fs.copyFileSync(file, dest);
-  const old = fs.readdirSync(dir).filter(f => f.endsWith('.json')).sort();
-  while (old.length > BACKUP_KEEP) fs.unlinkSync(path.join(dir, old.shift()));
-}
 
 // Guards against a client saving a freshly-initialized/empty state over real
 // data — this happens if a client loses its profile data (e.g. a failed
@@ -69,9 +51,9 @@ const MIME = {
   '.ico': 'image/x-icon'
 };
 
-function sendJson(res, status, obj) {
+function sendJson(res, status, obj, headers) {
   const body = JSON.stringify(obj);
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body) });
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body), ...headers });
   res.end(body);
 }
 
@@ -120,6 +102,9 @@ const server = http.createServer(async (req, res) => {
   const p = url.pathname;
 
   try {
+    // Agent API: bearer-key auth, its own error shape, no CORS (see agent-api.js)
+    if (p === '/api/agent' || p.startsWith('/api/agent/')) return await agentApi.handle(req, res, url);
+
     if (p === '/api/profiles' && req.method === 'GET') {
       const files = fs.readdirSync(DATA_DIR).filter(f => f.endsWith('.json'));
       return sendJson(res, 200, { profiles: files.map(f => f.slice(0, -5)) });
@@ -132,9 +117,11 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: 'Profile names can only use letters, numbers, - and _, up to 30 characters.' });
       }
       const file = profilePath(name);
-      if (fs.existsSync(file)) return sendJson(res, 409, { error: 'A profile with that name already exists.' });
-      fs.writeFileSync(file, JSON.stringify({}), 'utf8');
-      return sendJson(res, 200, { ok: true, name });
+      return await withLock(name, () => {
+        if (fs.existsSync(file)) return sendJson(res, 409, { error: 'A profile with that name already exists.' });
+        atomicWriteFileSync(file, JSON.stringify({}));
+        return sendJson(res, 200, { ok: true, name });
+      });
     }
 
     const profileMatch = p.match(/^\/api\/(?:state|profiles)\/([^/]+)$/);
@@ -145,36 +132,47 @@ const server = http.createServer(async (req, res) => {
 
       if (p.startsWith('/api/state/') && req.method === 'GET') {
         if (!fs.existsSync(file)) return sendJson(res, 404, { error: 'Profile not found.' });
-        const raw = fs.readFileSync(file, 'utf8');
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(raw || '{}');
+        const raw = fs.readFileSync(file, 'utf8') || '{}';
+        // ETag lets a client send If-Match on PUT so it cannot overwrite changes it has not seen (optional)
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'ETag': '"' + sha256(raw) + '"' });
+        return res.end(raw);
       }
 
       if (p.startsWith('/api/state/') && req.method === 'PUT') {
         const body = await readBody(req);
 
-        let existing = null;
-        if (fs.existsSync(file)) {
-          try { existing = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { existing = null; }
-        }
-        const wipeReason = detectSuspiciousWipe(existing, body);
-        if (wipeReason && url.searchParams.get('force') !== '1') {
-          console.error(`Refused save for "${name}": ${wipeReason}`);
-          try { quarantineRejectedSave(name, body); } catch (e) { console.error('Quarantine failed:', e.message); }
-          return sendJson(res, 409, {
-            error: 'Refused to save — this looks like it would wipe existing data (' + wipeReason + '). ' +
-              'Reload the app to pull your real saved data back down. If this wipe is actually intentional, retry the request with ?force=1.'
-          });
-        }
+        // same lock and atomic write as the agent API, so the two never interleave
+        return await withLock(name, () => {
+          let existing = null, rawExisting = null;
+          if (fs.existsSync(file)) {
+            rawExisting = fs.readFileSync(file, 'utf8');
+            try { existing = JSON.parse(rawExisting); } catch (e) { existing = null; }
+          }
+          const ifMatch = req.headers['if-match'];
+          if (ifMatch !== undefined && ifMatch.trim() !== '*' && ifMatch.replace(/^W\//, '').replace(/"/g, '').trim() !== sha256(rawExisting || '{}')) {
+            return sendJson(res, 412, { error: 'The saved data changed since you loaded it (for example by an agent). Reload to get the latest, then retry.' });
+          }
+          const wipeReason = detectSuspiciousWipe(existing, body);
+          if (wipeReason && url.searchParams.get('force') !== '1') {
+            console.error(`Refused save for "${name}": ${wipeReason}`);
+            try { quarantineRejectedSave(name, body); } catch (e) { console.error('Quarantine failed:', e.message); }
+            return sendJson(res, 409, {
+              error: 'Refused to save — this looks like it would wipe existing data (' + wipeReason + '). ' +
+                'Reload the app to pull your real saved data back down. If this wipe is actually intentional, retry the request with ?force=1.'
+            });
+          }
 
-        try { backupProfile(name); } catch (e) { console.error('Backup failed for ' + name + ':', e.message); }
-        fs.writeFileSync(file, JSON.stringify(body ?? {}), 'utf8');
-        return sendJson(res, 200, { ok: true });
+          const text = JSON.stringify(body ?? {});
+          saveProfileText(name, text);
+          return sendJson(res, 200, { ok: true }, { ETag: '"' + sha256(text) + '"' });
+        });
       }
 
       if (p.startsWith('/api/profiles/') && req.method === 'DELETE') {
-        if (fs.existsSync(file)) fs.unlinkSync(file);
-        return sendJson(res, 200, { ok: true });
+        return await withLock(name, () => {
+          if (fs.existsSync(file)) fs.unlinkSync(file);
+          return sendJson(res, 200, { ok: true });
+        });
       }
     }
 
@@ -186,7 +184,13 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Quest Log server running on http://0.0.0.0:${PORT}`);
-  console.log(`Data stored in: ${DATA_DIR}`);
-});
+// `node server.js --create-key <profile> [--scope read|write] [--label name]`, `--list-keys`,
+// `--revoke-key <id>` manage agent API keys and exit instead of starting the server.
+if (require.main === module && !agentKeys.runCli(process.argv.slice(2))) {
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Quest Log server running on http://0.0.0.0:${PORT}`);
+    console.log(`Data stored in: ${DATA_DIR}`);
+  });
+}
+
+module.exports = { server };

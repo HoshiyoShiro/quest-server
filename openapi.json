@@ -1,0 +1,45 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Quest Log Agent API",
+    "version": "1.0.0",
+    "description": "Item-level API for AI agents. Send 'Authorization: Bearer <key>' (create keys with 'node server.js --create-key <profile> --scope read|write'). A key is bound to one profile. Item 'version' (also the ETag) is a hash of the item content; send it back as If-Match on PATCH, DELETE and actions to avoid overwriting changes. Errors are always {\"error\":{\"code\",\"message\"}}. Limit: 60 requests per minute per key (429 + Retry-After), 256 KB bodies, 500 items per collection. Quest actions return 409 stale_state until the web app has opened the profile on the current day/week/month."
+  },
+  "servers": [{ "url": "/api/agent/v1" }],
+  "security": [{ "bearer": [] }],
+  "components": {
+    "securitySchemes": { "bearer": { "type": "http", "scheme": "bearer" } },
+    "parameters": {
+      "collection": { "name": "collection", "in": "path", "required": true, "schema": { "type": "string", "enum": ["daily-quests", "weekly-quests", "monthly-quests", "goals", "rewards", "quotes"] } },
+      "id": { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+      "ifMatch": { "name": "If-Match", "in": "header", "required": false, "description": "Item version/ETag from a previous GET. 412 if the item changed since.", "schema": { "type": "string" } }
+    },
+    "schemas": {
+      "Error": { "type": "object", "properties": { "error": { "type": "object", "properties": { "code": { "type": "string" }, "message": { "type": "string" } } } } },
+      "Item": { "type": "object", "description": "Stored item plus 'version'. Fields by collection: daily-quests {name, points 1-1000, category, days[0-6], subs[]}; weekly-quests and monthly-quests {name, points 1-1000, category, subs[]}; goals {name, points 1-100000, category}; rewards {name, cost 1-1000000, rarity common|rare|epic|legendary}; quotes {text, author}. Other fields (id, streak, completed..., doneCount, date) are read-only.", "additionalProperties": true }
+    },
+    "responses": {
+      "Error": { "description": "Error. Codes: invalid_json 400, unauthorized 401, forbidden 403, not_found 404, method_not_allowed 405, conflict codes 409 (stale_state, already_complete, not_complete, not_active_today, insufficient_points, item_completed, limit_reached), precondition_failed 412, payload_too_large 413, validation_failed 422, rate_limited 429, internal_error/storage_error 500.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+    }
+  },
+  "paths": {
+    "/openapi.json": { "get": { "summary": "This document (no key needed)", "security": [], "responses": { "200": { "description": "OpenAPI document" } } } },
+    "/profile": { "get": { "summary": "Profile summary: points, rank, streaks, counts, stale flag", "responses": { "200": { "description": "Summary" }, "default": { "$ref": "#/components/responses/Error" } } } },
+    "/achievements": { "get": { "summary": "List achievements with unlocked state (read-only)", "responses": { "200": { "description": "{items,total}" } } } },
+    "/achievements/{id}": { "get": { "summary": "One achievement", "parameters": [{ "$ref": "#/components/parameters/id" }], "responses": { "200": { "description": "Achievement" }, "404": { "$ref": "#/components/responses/Error" } } } },
+    "/{collection}": {
+      "parameters": [{ "$ref": "#/components/parameters/collection" }],
+      "get": { "summary": "List items. Query: limit (1-500, default 100), offset, category, done (true|false, quests and goals)", "responses": { "200": { "description": "{items,total,limit,offset}; ETag header" } } },
+      "post": { "summary": "Create an item (scope write). 'name' (quotes: 'text') is required, other fields default like the web UI", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object" } } } }, "responses": { "201": { "description": "Created item; Location and ETag headers" }, "409": { "$ref": "#/components/responses/Error" }, "422": { "$ref": "#/components/responses/Error" } } }
+    },
+    "/{collection}/{id}": {
+      "parameters": [{ "$ref": "#/components/parameters/collection" }, { "$ref": "#/components/parameters/id" }],
+      "get": { "summary": "Get one item; ETag header", "responses": { "200": { "description": "Item" }, "404": { "$ref": "#/components/responses/Error" } } },
+      "patch": { "summary": "Change some fields (scope write). Unknown or read-only fields are rejected", "parameters": [{ "$ref": "#/components/parameters/ifMatch" }], "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object" } } } }, "responses": { "200": { "description": "Updated item" }, "412": { "$ref": "#/components/responses/Error" }, "422": { "$ref": "#/components/responses/Error" } } },
+      "delete": { "summary": "Delete an item (scope write)", "parameters": [{ "$ref": "#/components/parameters/ifMatch" }], "responses": { "204": { "description": "Deleted" }, "412": { "$ref": "#/components/responses/Error" } } }
+    },
+    "/{collection}/{id}/complete": { "post": { "summary": "Complete a quest or goal (same points, streak and activity rules as the web UI). Collections: daily-quests, weekly-quests, monthly-quests, goals", "parameters": [{ "$ref": "#/components/parameters/collection" }, { "$ref": "#/components/parameters/id" }, { "$ref": "#/components/parameters/ifMatch" }], "responses": { "200": { "description": "{item, effects, profile}" }, "409": { "$ref": "#/components/responses/Error" } } } },
+    "/{collection}/{id}/uncomplete": { "post": { "summary": "Undo a completion (same rules as unchecking in the UI)", "parameters": [{ "$ref": "#/components/parameters/collection" }, { "$ref": "#/components/parameters/id" }, { "$ref": "#/components/parameters/ifMatch" }], "responses": { "200": { "description": "{item, effects, profile}" }, "409": { "$ref": "#/components/responses/Error" } } } },
+    "/rewards/{id}/redeem": { "post": { "summary": "Redeem (claim) a reward; needs enough points", "parameters": [{ "$ref": "#/components/parameters/id" }, { "$ref": "#/components/parameters/ifMatch" }], "responses": { "200": { "description": "{item, effects, profile}" }, "409": { "$ref": "#/components/responses/Error" } } } }
+  }
+}
